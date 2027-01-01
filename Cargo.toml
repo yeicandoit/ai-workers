@@ -1,0 +1,30 @@
+[package]
+name = "ai-workers"
+version = "0.1.0"
+edition = "2021"
+publish = false
+default-run = "ai-workers"
+
+# Build the fixture executable for integration tests, not for a normal build/install.
+[[bin]]
+name = "ai-workers-test-fixture"
+path = "tests/fixtures/runner.rs"
+required-features = ["test-fixtures"]
+test = false
+bench = false
+
+[features]
+test-fixtures = ["dep:basic-toml"]
+
+[dev-dependencies]
+ai-workers = { path = ".", features = ["test-fixtures"] }
+
+[dependencies]
+basic-toml = { version = "0.1.10", optional = true }
+anyhow = "1"
+clap = { version = "4.5", features = ["derive"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+tempfile = "3.20"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "process", "rt", "signal", "time"] }

@@ -2,7 +2,7 @@
 
 目标：授权用户在指定项目的工单评论中 @机器人并说明任务，`ai-workers` 调用 `Agents::handle`，以机器人身份把结果回复到同一工单。第一版只处理**新增评论**，编辑旧评论不触发任务。
 
-现状：`src/agents.rs` 已实现分类、调用 Code/Ops worker 和生成回复文本，不负责收发 Jira 请求。仓库尚无 `Cargo.toml`、`Issue` 定义或 HTTP 服务入口。已在 `https://jira.eniot.io` 只读确认配置账号具有 `ADMINISTER` 权限；尚未配置 webhook。`.jira` 仅用于本次本地配置核验，不是调用入口。
+现状：本地适配器已实现主 agent 多轮决策、Code/Ops 执行与只读复核、同次运行内的终端问答及结果文本，不负责收发 Jira 请求。仓库已有 Rust crate、`Issue` 定义和[本地终端入口](src/main.rs)，尚无 HTTP 服务入口。已在 `https://jira.eniot.io` 只读确认配置账号具有 `ADMINISTER` 权限；尚未配置 webhook。`.jira` 仅用于本次本地配置核验，不是调用入口。
 ## 1. 确认 Jira 配置和授权范围
 - [x] 本站 `GET /rest/api/2/serverInfo` 返回 Jira Server 7.12.3（build 712004）。后续以本站 REST v2 的真实响应为准，不套用 Cloud 的 accountId 或评论正文格式。
 - [x] TLS 下的 HTTP Basic 认证已实测：`GET /rest/api/2/myself` 返回配置账号身份；`GET /rest/api/2/mypermissions?permissions=ADMINISTER` 返回 `havePermission: true`。该账号只做管理配置，不作为运行时机器人。
@@ -12,7 +12,8 @@
 - [ ] **核对真实 mention**：由负责人提供试点工单 key 和一条已 @独立机器人的非敏感评论 ID。只读取指定评论，核对原始 mention 及其对应用户、正文、作者 key、评论 ID、可见性；只保存替换过内容和标识的样例。未知格式或受限评论默认不执行，不把显示名当身份。
 ## 2. 接收评论并判断是否执行
 
-- [ ] 补齐 Rust crate、依赖和服务入口，定义 `Issue { key, issue_type, summary, description, request }`。先让 `cargo test` 跑通 `tests/agents/mod.rs` 中已有的适配器测试。
+- [x] 补齐 Rust crate、依赖、`Issue { key, issue_type, summary, description, request }` 和本地工单命令行入口。
+- [x] 使用假 Codex 验证本地适配器和终端入口（`cargo test --locked`）；这些测试不代替真实 runner 和 Jira 联调。
 - [ ] 实现 `POST /webhooks/jira`，提供 Jira 可达的 HTTPS 地址。按本站支持的机制验证请求来源（例如 webhook 签名或受控网关鉴权），限制请求体大小；验证失败不得入队。
 - [ ] 只接收试点项目的新增评论，忽略机器人自己的回评、未提及机器人及非目标事件。按固定 Jira 站点和事件 ID 核对工单、评论和作者；确认作者有权操作目标工作区，再将去掉机器人 mention 的任务正文放入 `Issue.request`。项目与工作区由服务端映射，不接受评论指定的本地路径。
 - [ ] 对第一版不支持的受限评论、空任务及超长输入明确处理；不能确认可见性时不执行、不公开回评。明确哪些工单字段允许发送给模型。
