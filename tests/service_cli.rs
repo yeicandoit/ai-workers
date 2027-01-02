@@ -106,9 +106,20 @@ struct Fixture(TempDir);
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_beads_store(true)
+    }
+
+    fn new_uninitialized() -> Self {
+        Self::with_beads_store(false)
+    }
+
+    fn with_beads_store(initialized: bool) -> Self {
         let f = Self(tempfile::tempdir().unwrap());
-        for dir in ["state", "work", "project/.beads", "home"] {
+        for dir in ["state", "work", "project", "home"] {
             fs::create_dir_all(f.path(dir)).unwrap();
+        }
+        if initialized {
+            fs::create_dir(f.path("project/.beads")).unwrap();
         }
         fs::set_permissions(f.path("state"), fs::Permissions::from_mode(0o700)).unwrap();
         fixture_bin::install(&f.path("bd"));
@@ -144,6 +155,23 @@ impl Fixture {
             cmd.arg(flag).arg(self.path(dir));
         }
         cmd.args(["--timeout-secs", "90"]);
+        Process::spawn(cmd, self.0.path())
+    }
+
+    fn serve_with_base(&self, base: &Path) -> Process {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ai-workers"));
+        cmd.current_dir(self.0.path())
+            .env_clear()
+            .env("PATH", self.0.path())
+            .env("HOME", self.path("home"))
+            .stdin(Stdio::null())
+            .args(["serve", "--base-dir"])
+            .arg(base)
+            .args(["--bd"])
+            .arg(self.path("bd"))
+            .args(["--codex"])
+            .arg(self.path("service-codex"))
+            .args(["--timeout-secs", "90"]);
         Process::spawn(cmd, self.0.path())
     }
 
@@ -217,6 +245,23 @@ impl Fixture {
 
         // A plausible receipt is not proof of creation. Check the backing store independently.
         assert!(self.bead_status(key).is_string());
+    }
+    fn chat_queue(&self, input: &str) -> (ExitStatus, String, String) {
+        let input_path = self.path("chat-input.txt");
+        fs::write(&input_path, input).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ai-workers"));
+        cmd.current_dir(self.0.path())
+            .env_clear()
+            .env("PATH", self.0.path())
+            .env("HOME", self.path("home"))
+            .args(["chat", "--queue", "--state-dir"])
+            .arg(self.path("state"))
+            .args(["--base-dir"])
+            .arg(self.path("chat-router"))
+            .args(["--codex"])
+            .arg(self.path("service-codex"))
+            .stdin(File::open(input_path).unwrap());
+        Process::spawn(cmd, self.0.path()).finish()
     }
     fn bead_status(&self, key: &str) -> Value {
         let mut show = Command::new(self.path("bd"));
@@ -317,6 +362,58 @@ fn bead(key: &str) -> String {
 }
 
 #[test]
+fn serve_creates_service_roots_from_base_dir() {
+    let f = Fixture::new();
+    let base = f.path("automatic-root");
+    let mut daemon = f.serve_with_base(&base);
+    assert!(
+        poll(|| {
+            if let Some(status) = daemon.child.try_wait().unwrap() {
+                panic!("serve exited {status}: {:?}", daemon.streams());
+            }
+            base.join("state/service.json").is_file()
+        }),
+        "serve did not initialize the base directory"
+    );
+    for name in ["state", "work", "beads-project"] {
+        assert!(base.join(name).is_dir(), "missing {name}");
+    }
+    assert_eq!(
+        fs::metadata(base.join("state"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert!(base.join("beads-project/.beads").is_dir());
+    daemon.crash();
+}
+
+#[test]
+fn serve_rejects_a_nonempty_uninitialized_beads_project() {
+    let f = Fixture::new_uninitialized();
+    fs::write(f.path("project/unrelated"), "do not modify").unwrap();
+    let (status, _, _) = f.serve().finish();
+    assert!(!status.success());
+    assert!(!f.path("project/.beads").exists());
+    assert!(!f.path("init-count").exists());
+}
+
+#[test]
+fn serve_initializes_an_empty_beads_project_only_once() {
+    let f = Fixture::new_uninitialized();
+    let first = f.start();
+    assert!(f.path("project/.beads").is_dir());
+    assert_eq!(fs::read_to_string(f.path("init-count")).unwrap(), "1");
+    first.crash();
+
+    let second = f.start();
+    assert_eq!(fs::read_to_string(f.path("init-count")).unwrap(), "1");
+    second.crash();
+}
+
+#[test]
 fn kiro_provider_processes_service_tickets_without_changing_codex_defaults() {
     let f = Fixture::new();
     let daemon = f.start_kiro();
@@ -326,6 +423,38 @@ fn kiro_provider_processes_service_tickets_without_changing_codex_defaults() {
     f.states(&[(A, "resolved")]);
     assert_eq!(f.calls(A), "supervisor\ncode\nsupervisor\n");
     f.check_workspace(A);
+    daemon.crash();
+}
+
+#[test]
+fn chat_queue_registers_multiple_tasks_without_waiting_for_workers() {
+    let f = Fixture::new();
+    let daemon = f.start();
+    let (status, out, err) = f.chat_queue("first queued task\nsecond queued task\n/exit\n");
+    assert!(status.success(), "chat queue failed: {err}");
+    assert!(!out.contains("private-") && !err.contains("private-"));
+    let rows = f.status();
+    let keys = rows
+        .iter()
+        .filter_map(|row| row["key"].as_str())
+        .filter(|key| key.starts_with("CHAT-"))
+        .collect::<Vec<_>>();
+    assert_eq!(keys.len(), 2, "chat output: {out}");
+    for key in keys {
+        assert!(out.contains(key), "missing receipt for {key}: {out}");
+        assert!(f.bead_status(key).is_string());
+    }
+    for name in [
+        "chat-router",
+        "chat-router/control",
+        "chat-router/code",
+        "chat-router/ops",
+    ] {
+        assert_eq!(
+            fs::metadata(f.path(name)).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+    }
     daemon.crash();
 }
 

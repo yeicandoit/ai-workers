@@ -18,6 +18,18 @@ fn parent_pid() -> libc::pid_t {
 pub(super) fn run(root: &Path) -> Result<()> {
     let parent = parent_pid();
     let data = codex_prompt()?;
+    if data["message"].is_string() {
+        ensure!(
+            env::current_dir()? == root.join("chat-router/control"),
+            "unexpected chat router workspace"
+        );
+        ensure!(data["history"].is_array(), "missing chat history");
+        return write_reply(&json!({
+            "action": "code",
+            "focus": "Apply the authorized local chat request.",
+            "reply": "任务将加入队列。"
+        }));
+    }
     let key = data["ticket"]["key"]
         .as_str()
         .context("missing ticket key")?;
@@ -92,7 +104,12 @@ pub(super) fn run(root: &Path) -> Result<()> {
                 fs::read_to_string(cwd.join("example.txt"))? == format!("{key}\n"),
                 "unexpected edit"
             );
-            json!({"outcome": "completed", "effect": "already_satisfied", "checks": "passed", "evidence": "private-verified"})
+            json!({
+                "outcome": "completed",
+                "effect": "already_satisfied",
+                "checks": "passed",
+                "evidence": "private-verified"
+            })
         }
         Some(action) => {
             ensure!(action == role, "unexpected worker role");

@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, env, fs::File, io, path::Path};
+use std::{collections::BTreeMap, env, fs, fs::File, io, path::Path};
 
 use anyhow::{ensure, Context, Result};
 use clap::{Parser, Subcommand};
@@ -15,6 +15,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    Init {
+        #[arg(long)]
+        non_interactive: bool,
+        #[arg(long)]
+        skip_agents: bool,
+        #[arg(long)]
+        skip_hooks: bool,
+        #[arg(long)]
+        no_adopt: bool,
+    },
     Create {
         #[arg(long)]
         title: String,
@@ -56,23 +66,40 @@ impl Bead {
     }
 }
 
-pub(super) fn run(_root: &Path) -> Result<()> {
+pub(super) fn run(root: &Path) -> Result<()> {
     let store = env::current_dir()?.join(".beads");
     ensure!(
-        store.is_dir()
-            && env::var_os("BEADS_DIR").as_deref().map(Path::new) == Some(store.as_path()),
+        env::var_os("BEADS_DIR").as_deref().map(Path::new) == Some(store.as_path()),
         "invalid BEADS_DIR"
     );
     let actor = env::var("BD_ACTOR")?;
     ensure!(actor == "ai-workers", "unexpected BD_ACTOR");
-    // Remove exactly one --json, which the caller may place anywhere in argv.
     let mut args: Vec<_> = env::args_os().collect();
-    let index = args[1..]
+    let json = args[1..]
         .iter()
         .position(|a| a == "--json")
-        .context("bd requires --json")?;
-    args.remove(index + 1);
+        .map(|index| args.remove(index + 1))
+        .is_some();
     let cli = Cli::try_parse_from(args)?;
+    if let Command::Init {
+        non_interactive,
+        skip_agents,
+        skip_hooks,
+        no_adopt,
+    } = &cli.command
+    {
+        ensure!(
+            !json && *non_interactive && *skip_agents && *skip_hooks && *no_adopt,
+            "unsafe Beads initialization"
+        );
+        ensure!(!store.exists(), "duplicate Beads initialization");
+        fs::create_dir(&store)?;
+        fs::write(root.join("init-count"), "1")?;
+        println!("initialized");
+        return Ok(());
+    }
+    ensure!(json, "bd requires --json");
+    ensure!(store.is_dir(), "invalid BEADS_DIR");
 
     // Lock a separate inode: persisting the temporary file replaces the data inode.
     let lock = File::options()
@@ -90,20 +117,34 @@ pub(super) fn run(_root: &Path) -> Result<()> {
     };
     let mut changed = false;
     let result = match cli.command {
+        Command::Init { .. } => unreachable!("initialization returned above"),
         Command::Create {
             title,
             external_ref,
             ..
         } => {
-            ensure!(
-                title == format!("Offline example {external_ref}"),
-                "unexpected title"
-            );
-            ensure!(
-                io::read_to_string(io::stdin().lock())?
-                    == "private-description\n\nRequest:\nprivate-request",
-                "unexpected body"
-            );
+            if external_ref.starts_with("CHAT-") {
+                ensure!(
+                    title == format!("Queued chat task {external_ref}"),
+                    "unexpected chat title"
+                );
+                ensure!(
+                    io::read_to_string(io::stdin().lock())?.starts_with(
+                        "Task submitted through the local chat queue.\n\nRequest:\nUser request:\n"
+                    ),
+                    "unexpected chat body"
+                );
+            } else {
+                ensure!(
+                    title == format!("Offline example {external_ref}"),
+                    "unexpected title"
+                );
+                ensure!(
+                    io::read_to_string(io::stdin().lock())?
+                        == "private-description\n\nRequest:\nprivate-request",
+                    "unexpected body"
+                );
+            }
             let id = format!("bd-{}", external_ref.to_lowercase());
             ensure!(!beads.contains_key(&id), "duplicate bead");
             let result = json!({"id": id, "status": "open"});
