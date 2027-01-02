@@ -13,7 +13,7 @@ use integrations::{Beads, Jira};
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -49,15 +49,22 @@ pub(super) enum Command {
 
 #[derive(Args)]
 pub(super) struct Serve {
+    /// 服务根目录；自动创建 state、work 和 beads-project 三个私有子目录
+    #[arg(
+        long,
+        value_name = "DIR",
+        conflicts_with_all = ["state_dir", "work_root", "beads_project"]
+    )]
+    base_dir: Option<PathBuf>,
     /// 已存在、权限 0700 的本地私有目录
-    #[arg(long)]
-    state_dir: PathBuf,
+    #[arg(long, required_unless_present = "base_dir")]
+    state_dir: Option<PathBuf>,
     /// 已存在的目录；每张工单拥有自己的 control/code/ops 目录
-    #[arg(long)]
-    work_root: PathBuf,
+    #[arg(long, required_unless_present = "base_dir")]
+    work_root: Option<PathBuf>,
     /// 已初始化、无重定向的专用 Beads 项目
-    #[arg(long)]
-    beads_project: PathBuf,
+    #[arg(long, required_unless_present = "base_dir")]
+    beads_project: Option<PathBuf>,
     /// 可信且固定版本的可执行文件路径
     #[arg(long)]
     bd: PathBuf,
@@ -161,10 +168,98 @@ fn lock_root(path: &Path) -> Result<fs::File> {
         .context("另一个服务已占用此工作目录或 Beads 项目")?;
     Ok(dir)
 }
+
+/// The automatic initializer may only claim an empty, dedicated project directory.
+fn needs_beads_init(project: &Path) -> Result<bool> {
+    let store = project.join(".beads");
+    match store.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            ensure!(
+                project.read_dir()?.next().is_none(),
+                "new Beads project directory must be empty"
+            );
+            Ok(true)
+        }
+        Ok(metadata) => {
+            ensure!(
+                metadata.is_dir()
+                    && store.canonicalize()? == store
+                    && matches!(
+                        store.join("redirect").symlink_metadata(),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound
+                    ),
+                "Beads project must own its initialized store"
+            );
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+struct ServiceRoots {
+    state: PathBuf,
+    work: PathBuf,
+    project: PathBuf,
+}
+
+fn create_private_directory(path: &Path) -> Result<()> {
+    ensure!(
+        path.is_absolute(),
+        "service base directory must be absolute"
+    );
+    let created = match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(e) => return Err(e.into()),
+    };
+    if created {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    let metadata = path.symlink_metadata()?;
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    let owner = unsafe { libc::geteuid() };
+    ensure!(
+        metadata.is_dir()
+            && !metadata.file_type().is_symlink()
+            && metadata.uid() == owner
+            && metadata.mode() & 0o7777 == 0o700
+            && path.canonicalize()? == path,
+        "service directory must be private and must not be redirected"
+    );
+    Ok(())
+}
+
+fn service_roots(opts: &Serve) -> Result<ServiceRoots> {
+    if let Some(base) = &opts.base_dir {
+        create_private_directory(base)?;
+        let state = base.join("state");
+        let work = base.join("work");
+        let project = base.join("beads-project");
+        for path in [&state, &work, &project] {
+            create_private_directory(path)?;
+        }
+        Ok(ServiceRoots {
+            state,
+            work,
+            project,
+        })
+    } else {
+        Ok(ServiceRoots {
+            state: opts.state_dir.clone().context("missing --state-dir")?,
+            work: opts.work_root.clone().context("missing --work-root")?,
+            project: opts
+                .beads_project
+                .clone()
+                .context("missing --beads-project")?,
+        })
+    }
+}
+
 async fn serve(opts: Serve) -> Result<()> {
-    let store = Store::open(&opts.state_dir)?;
+    let roots = service_roots(&opts)?;
+    let store = Store::open(&roots.state)?;
     let _owner =
-        exclusive(&opts.state_dir.join("daemon.lock")).context("服务已运行或无法取得目录锁")?;
+        exclusive(&roots.state.join("daemon.lock")).context("服务已运行或无法取得目录锁")?;
     let exe = |p: &Path| -> Result<PathBuf> {
         let p = p.canonicalize().context("找不到配置的可执行文件")?;
         ensure!(
@@ -185,8 +280,8 @@ async fn serve(opts: Serve) -> Result<()> {
             .context("--provider kiro requires --kiro")?,
     };
     let cfg = Config {
-        work: opts.work_root.canonicalize()?,
-        project: opts.beads_project.canonicalize()?,
+        work: roots.work.canonicalize()?,
+        project: roots.project.canonicalize()?,
         bd: exe(&opts.bd)?,
         provider: opts.provider,
         codex: (opts.provider == Provider::Codex)
@@ -199,7 +294,7 @@ async fn serve(opts: Serve) -> Result<()> {
             .ok()
             .map(|url| url.trim_end_matches('/').to_owned()),
     };
-    let state = opts.state_dir.canonicalize()?;
+    let state = roots.state.canonicalize()?;
     let dirs = [&state, &cfg.work, &cfg.project];
     for (i, p) in dirs.iter().enumerate() {
         ensure!(
@@ -216,17 +311,19 @@ async fn serve(opts: Serve) -> Result<()> {
             .all(|p| !p.starts_with(&cfg.work)),
         "executables must be outside workspaces"
     );
-    let db = cfg.project.join(".beads");
-    ensure!(
-        db.is_dir()
-            && db.canonicalize()? == db
-            && matches!(db.join("redirect").symlink_metadata(), Err(e) if e.kind()==io::ErrorKind::NotFound),
-        "Beads project must own its initialized store"
-    );
     // Two state directories must not create separate three-slot pools on the
     // same project or writable tree. Advisory locks create no project files.
     let _work_owner = lock_root(&cfg.work)?;
     let _project_owner = lock_root(&cfg.project)?;
+    if needs_beads_init(&cfg.project)? {
+        cfg.beads().initialize().await?;
+        // A successful process exit alone does not prove the new store can serve requests.
+        cfg.beads().ready().await?;
+    }
+    ensure!(
+        !needs_beads_init(&cfg.project)?,
+        "Beads project initialization did not create a store"
+    );
     if let Some(bound) = load_json::<Config>(&config_path(&state))? {
         ensure!(
             bound == cfg,
@@ -272,7 +369,7 @@ async fn serve(opts: Serve) -> Result<()> {
     }
 }
 
-async fn submit(dir: PathBuf, issue: Issue, jira: bool) -> Result<()> {
+async fn register(dir: PathBuf, issue: Issue, jira: bool) -> Result<(serde_json::Value, bool)> {
     let store = Store::open(&dir)?;
     let cfg = bound_config(&dir)?;
     Beads::validate(&issue)?;
@@ -308,7 +405,17 @@ async fn submit(dir: PathBuf, issue: Issue, jira: bool) -> Result<()> {
         }
         Ok(j.view())
     })?;
+    Ok((view, ok))
+}
+async fn submit(dir: PathBuf, issue: Issue, jira: bool) -> Result<()> {
+    let (view, ok) = register(dir, issue, jira).await?;
     println!("{view}");
+    ensure!(ok, "Beads registration not confirmed");
+    Ok(())
+}
+/// Register a chat-derived task in the bound Beads queue without writing a receipt to stdout.
+pub(super) async fn enqueue_chat(state_dir: PathBuf, issue: Issue) -> Result<()> {
+    let (_, ok) = register(state_dir, issue, false).await?;
     ensure!(ok, "Beads registration not confirmed");
     Ok(())
 }

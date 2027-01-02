@@ -123,6 +123,13 @@ fn record(bytes: &[u8], id: &str) -> Result<Record> {
 }
 
 impl Beads {
+    pub(super) async fn initialize(&self) -> Result<()> {
+        let (mut cmd, _home) = crate::bd_cli::init_command(&self.bin, &self.project)?;
+        cmd.as_std_mut().process_group(0);
+        run(cmd, &[], MAX_REPLY, CALL_TIMEOUT).await?;
+        Ok(())
+    }
+
     async fn bd(&self, args: &[&str], input: &[u8], max: usize) -> Result<Vec<u8>> {
         let (mut cmd, _home) = crate::bd_cli::command(&self.bin, &self.project, args)?;
         cmd.as_std_mut().process_group(0);
@@ -582,8 +589,19 @@ print(Path('reply').read_text() if Path('reply').exists() else json.dumps(result
 
     const TOKEN: &str = "fixture-secret-123";
     fn config() -> HashMap<&'static str, String> {
-        let map: serde_json::Map<_, _> = STATES.iter().enumerate().map(|(i,s)|
-            (s.to_string(), serde_json::json!({"status_id": (100+i).to_string(), "transition_id": (20+i).to_string()}))).collect();
+        let map: serde_json::Map<_, _> = STATES
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                (
+                    s.to_string(),
+                    serde_json::json!({
+                        "status_id": (100 + i).to_string(),
+                        "transition_id": (20 + i).to_string()
+                    }),
+                )
+            })
+            .collect();
         HashMap::from([
             ("JIRA_BASE_URL", "https://tenant.example/".into()),
             ("JIRA_EMAIL", "bot@example.org".into()),

@@ -161,11 +161,21 @@ async fn dispatch(store: &Store, cfg: &Arc<Config>, timeout: Duration) -> Result
             Some(result) = queries.join_next(), if !queries.is_empty() => {
                 match result.context("ready query stopped unexpectedly")? {
                     Ok(ids) => admit(store, cfg, &mut calls, ids, timeout)?,
-                    Err(_) => { eprintln!("ai-workers: Beads ready unavailable; queued work retained"); tick.reset_after(Duration::from_secs(5)); },
+                    Err(_) => {
+                        eprintln!("ai-workers: Beads ready unavailable; queued work retained");
+                        tick.reset_after(Duration::from_secs(5));
+                    }
                 }
             },
             _ = tick.tick() => {
-                if calls.len() < SLOTS && queries.is_empty() && store.read(|jobs| Ok(jobs.iter().any(|j| j.state==State::Queued && j.bead_pending.is_empty())))? {
+                if calls.len() < SLOTS
+                    && queries.is_empty()
+                    && store.read(|jobs| {
+                        Ok(jobs.iter().any(|j| {
+                            j.state == State::Queued && j.bead_pending.is_empty()
+                        }))
+                    })?
+                {
                     let bd = cfg.beads(); queries.spawn(async move { bd.ready().await });
                 }
             }

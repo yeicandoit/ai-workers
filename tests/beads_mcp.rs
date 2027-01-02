@@ -42,7 +42,14 @@ impl Fixture {
         fixture_bin::install(&p.join("beads-codex"));
         fixture_bin::install(&bd);
         let mut requests = vec![
-            json!({"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{}},"clientInfo":{"name":"codex","version":"x"}}}),
+            json!({
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {"roots": {}},
+                    "clientInfo": {"name": "codex", "version": "x"}
+                }
+            }),
             json!({"method":"tools/list"}),
         ];
         for (name, args) in [
@@ -58,7 +65,14 @@ impl Fixture {
             requests.push(json!({"method":"tools/call","params":{"name":name,"arguments":args}}));
         }
         requests.push(json!({"method":"resources/read","params":{"uri":"file:///other"}}));
-        requests.push(json!({"method":"tools/call","params":{"name":"show","arguments":{},"_meta":{"ignore":"never-forward"}}}));
+        requests.push(json!({
+            "method": "tools/call",
+            "params": {
+                "name": "show",
+                "arguments": {},
+                "_meta": {"ignore": "never-forward"}
+            }
+        }));
         requests.push(json!({"method":"tools/call","params":{"name":"show"}}));
         let mut wire = String::new();
         for (i, mut r) in requests.into_iter().enumerate() {
@@ -293,7 +307,16 @@ async fn only_one_fixed_progress_comment_can_reach_the_bound_ticket() {
         let f = Fixture::new(mode);
         let calls = [
             json!({"method":"initialize","params":{}}),
-            json!({"method":"tools/call","params":{"name":"comment_progress","arguments":{"text":"private-data","workspace_root":"/other"}}}),
+            json!({
+                "method": "tools/call",
+                "params": {
+                    "name": "comment_progress",
+                    "arguments": {
+                        "text": "private-data",
+                        "workspace_root": "/other"
+                    }
+                }
+            }),
             json!({"method":"tools/call","params":{"name":"comment_progress"}}),
             json!({"method":"tools/call","params":{"name":"comment_progress"}}),
         ];

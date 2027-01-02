@@ -17,7 +17,10 @@ const VERIFY: &str = r#"{"action":"verify","focus":"Check the offline example."}
 const CODE: &str = r#"{"action":"code","focus":"Check the authorized local change."}"#;
 const ASK_SCOPE: &str = r#"{"action":"ask_scope","focus":""}"#;
 const RESOLVE: &str = r#"{"action":"resolve","focus":""}"#;
-const PASSED: &str = r#"{"outcome":"completed","effect":"already_satisfied","checks":"passed","evidence":"private-check-evidence"}"#;
+const PASSED: &str = concat!(
+    r#"{"outcome":"completed","effect":"already_satisfied","checks":"passed","#,
+    r#""evidence":"private-check-evidence"}"#
+);
 
 struct Fixture(TempDir);
 
@@ -54,11 +57,19 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str], stdin: &str) -> Output {
+        self.run_with_env(args, stdin, &[])
+    }
+
+    fn run_with_env(&self, args: &[&str], stdin: &str, envs: &[(&str, &str)]) -> Output {
         self.put("input", stdin);
-        Command::new(env!("CARGO_BIN_EXE_ai-workers"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ai-workers"));
+        command
             .current_dir(self.0.path())
-            .env_clear() // Never inherit a provider key or resolve a real Codex from PATH.
-            .env("PATH", self.0.path())
+            .env_clear() // Keep the test process independent from the host environment.
+            .env(
+                "PATH",
+                format!("{}:/usr/local/bin:/usr/bin:/bin", self.0.path().display()),
+            )
             .args([
                 "--control-dir",
                 "control",
@@ -67,7 +78,27 @@ impl Fixture {
                 "--ops-dir",
                 "ops",
             ])
-            .args(args)
+            .args(args);
+        for (name, value) in envs {
+            command.env(name, value);
+        }
+        command
+            .stdin(File::open(self.0.path().join("input")).unwrap())
+            .output()
+            .unwrap()
+    }
+    fn run_chat(&self, stdin: &str) -> Output {
+        self.put("input", stdin);
+        Command::new(env!("CARGO_BIN_EXE_ai-workers"))
+            .current_dir(self.0.path())
+            .env_clear()
+            .env(
+                "PATH",
+                format!("{}:/usr/local/bin:/usr/bin:/bin", self.0.path().display()),
+            )
+            .args(["chat", "--base-dir"])
+            .arg(self.0.path().join("chat"))
+            .args(["--codex", "./codex"])
             .stdin(File::open(self.0.path().join("input")).unwrap())
             .output()
             .unwrap()
@@ -119,7 +150,7 @@ fn issue_file_resolves_after_verification_and_edits_only_the_ops_workspace() {
 }
 
 #[test]
-fn kiro_provider_uses_a_private_headless_sandboxed_session_and_validates_stdout_json() {
+fn kiro_provider_uses_logged_in_environment_and_validates_stdout_json() {
     let f = Fixture::new();
     f.put("ticket.json", TICKET);
     f.put("kiro", KIRO);
@@ -167,10 +198,8 @@ fn kiro_provider_uses_a_private_headless_sandboxed_session_and_validates_stdout_
     for n in 1..=5 {
         let env = f.get(&format!("{n}.env"));
         assert!(
-            env.lines().all(|name| matches!(
-                name,
-                "HOME" | "KIRO_HOME" | "KIRO_API_KEY" | "PATH" | "PWD" | "SHLVL" | "_"
-            )),
+            !env.lines()
+                .any(|name| matches!(name, "KIRO_HOME" | "KIRO_API_KEY")),
             "{env}"
         );
     }
@@ -180,6 +209,32 @@ fn kiro_provider_uses_a_private_headless_sandboxed_session_and_validates_stdout_
         f.data(1)["ticket"],
         serde_json::from_str::<Value>(TICKET).unwrap()
     );
+}
+
+#[test]
+fn kiro_provider_inherits_login_environment_without_an_api_key() {
+    let f = Fixture::new();
+    f.put("kiro", KIRO);
+    fs::set_permissions(f.0.path().join("kiro"), fs::Permissions::from_mode(0o700)).unwrap();
+    f.replies(&[ASK_SCOPE]);
+    let (out, err) = streams(
+        f.run_with_env(
+            &["--provider", "kiro", "--kiro", "./kiro"],
+            TICKET,
+            &[
+                ("HOME", "/home/logged-in-user"),
+                ("XDG_DATA_HOME", "/home/logged-in-user/.local/share"),
+                ("KIRO_API_KEY", "must-not-reach-kiro"),
+            ],
+        ),
+        3,
+    );
+    assert!(out.starts_with("Clarification needed:"), "{out}");
+    assert!(err.is_empty());
+    let env = f.get("1.env");
+    assert!(env.lines().any(|name| name == "HOME"), "{env}");
+    assert!(env.lines().any(|name| name == "XDG_DATA_HOME"), "{env}");
+    assert!(!env.lines().any(|name| name == "KIRO_API_KEY"), "{env}");
 }
 
 #[test]
@@ -336,6 +391,48 @@ fn raw_json_limit_is_inclusive_and_counts_bytes_before_parsing() {
         "1",
         "oversize input started another process"
     );
+}
+
+#[test]
+fn chat_answers_questions_and_delegates_local_tasks() {
+    let f = Fixture::new();
+    f.replies(&[
+        r#"{"action":"answer","focus":"","reply":"这是一个简短回答。"}"#,
+        r#"{"action":"code","focus":"Update the authorized local example.","reply":"我会交给 Code 子 agent 处理。"}"#,
+        r#"{"outcome":"completed","effect":"code_edit","checks":"not_run","evidence":"private-chat-evidence"}"#,
+    ]);
+    f.put("3.edit", "");
+    let (out, err) = streams(
+        f.run_chat("什么是本地检查？\n请更新已授权的本地示例\n/exit\n"),
+        0,
+    );
+    assert!(err.is_empty());
+    assert!(out.contains("这是一个简短回答。"));
+    assert!(out.contains("我会交给 Code 子 agent 处理。"));
+    assert!(out.contains("子 agent：Local code edited. Local checks were not run."));
+    assert_eq!(f.get("count"), "3");
+    assert_eq!(f.data(1)["message"], "什么是本地检查？");
+    assert_eq!(f.data(1)["history"], json!([]));
+    assert_eq!(f.data(2)["history"][0]["assistant"], "这是一个简短回答。");
+    assert_eq!(f.data(3)["focus"], "Update the authorized local example.");
+    assert_eq!(
+        f.get("3.cwd").trim_end(),
+        fs::canonicalize(f.0.path().join("chat/code"))
+            .unwrap()
+            .display()
+            .to_string()
+    );
+    assert_eq!(f.get("chat/code/worker-edit"), "fixture edit\n");
+    for relative in ["chat", "chat/control", "chat/code", "chat/ops"] {
+        assert_eq!(
+            fs::metadata(f.0.path().join(relative))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o700
+        );
+    }
 }
 
 #[test]
